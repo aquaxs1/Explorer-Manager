@@ -30,19 +30,19 @@ things go in the first place.
 | **New downloads** | Pile up in one folder until you clean up | Filed the moment they arrive |
 | **Routing by name** | Not possible — no rule engine | `Invoice` → your invoice folder |
 | **Duplicate names** | An overwrite dialog stops everything | Numbered automatically, never overwritten |
-| **Scripts / scheduled tasks** | Run on a timer, minutes late | Reacts within a second |
+| **Scripts / scheduled tasks** | Run on a timer, minutes late | Reacts to file arrivals |
 
 ---
 
 ## Features
 
-- **Real-time watching** — a file lands in Downloads and is gone within a
-  second. Moved, not copied, with no scan schedule.
+- **Real-time watching** — a file lands in Downloads and is sorted when the
+  file is ready. Moved, not copied, with no scan schedule.
 - **Runs from the tray** — closing the window hides it next to the clock and
   the sorting continues. Open it again, sort on demand, or quit from there.
-- **Waits for downloads to finish** — a file is only moved once it has stopped
-  growing, and `.crdownload`, `.part`, `.tmp` and Office's `~$` files are
-  ignored entirely.
+- **Waits for downloads to finish** — a file is moved after its size and
+  modification time settle for five seconds and Windows reports no open writer.
+  `.crdownload`, `.part`, `.tmp` and Office's `~$` files are ignored entirely.
 - **Sort existing files** — one button applies your rules to the pile that was
   already lying in the folder, not just to new arrivals.
 - **Rules that stack** — match on a filename keyword, a file extension, or

@@ -8,8 +8,12 @@ lying in a source folder.
 Requires: pip install watchdog
 """
 
+import ctypes
+import errno
 import logging
+import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,13 +35,41 @@ IGNORED_PREFIXES = ("~$", ".~")
 # How long to wait for a file to stop growing before giving up on it.
 STABLE_TIMEOUT = 120.0
 STABLE_INTERVAL = 0.5
-STABLE_READINGS = 2
+STABLE_READINGS = 10  # five seconds at the default sampling interval
 
 
 def is_temporary(filepath: Path) -> bool:
     """True for browser part-files and editor scratch files."""
     return (filepath.suffix.lower() in IGNORED_SUFFIXES
             or filepath.name.startswith(IGNORED_PREFIXES))
+
+
+def _writer_is_closed(filepath: Path) -> bool:
+    """Detect an open writer on Windows even during a long pause in writes.
+
+    A read handle with no write sharing cannot be opened while another process
+    has a write handle. On other platforms this is just a best-effort stat
+    stability check: there is no portable way to detect every open writer.
+    """
+    if os.name != "nt":
+        return True
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.HANDLE]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    handle = create_file(str(filepath), 0x80000000, 0x1 | 0x4, None, 3,
+                         0x80, None)  # GENERIC_READ, share READ/DELETE, OPEN_EXISTING
+    if handle == ctypes.c_void_p(-1).value:
+        return False
+    close_handle(handle)
+    return True
 
 
 def wait_until_complete(filepath: Path, timeout: float = STABLE_TIMEOUT,
@@ -49,23 +81,23 @@ def wait_until_complete(filepath: Path, timeout: float = STABLE_TIMEOUT,
     if the file disappeared or never settled within the timeout.
     """
     deadline = time.monotonic() + timeout
-    last_size = -1
+    last_signature = None
     stable = 0
     while time.monotonic() < deadline:
         try:
-            size = filepath.stat().st_size
+            info = filepath.stat()
+            signature = (info.st_size, info.st_mtime_ns)
         except FileNotFoundError:
             return False
         except OSError:
-            # Still locked by the writer - give it another round.
-            size = -1
-        if size >= 0 and size == last_size:
+            signature = None
+        if signature is not None and signature == last_signature:
             stable += 1
-            if stable >= STABLE_READINGS:
+            if stable >= STABLE_READINGS and _writer_is_closed(filepath):
                 return True
         else:
             stable = 0
-        last_size = size
+        last_signature = signature
         time.sleep(interval)
     log.warning("Gave up waiting for %s to finish writing", filepath.name)
     return False
@@ -89,32 +121,79 @@ def matches_rule(filepath: Path, rule: dict) -> bool:
 
 
 def unique_target(dest: Path, filepath: Path) -> Path:
-    """A free path in dest - existing files are never overwritten."""
+    """Find a candidate; the actual move still checks collisions atomically."""
     target = dest / filepath.name
     counter = 1
-    while target.exists():
+    while target.exists() or target.is_symlink():
         target = dest / f"{filepath.stem}_{counter}{filepath.suffix}"
         counter += 1
     return target
 
 
+def _publish_no_replace(source: Path, target: Path) -> None:
+    """Publish a complete file at an unused path without overwriting a rival.
+
+    Windows rename refuses an existing target. POSIX rename would replace it,
+    so use an atomic hard link instead, then unlink the old name separately.
+    """
+    if os.name == "nt":
+        os.rename(source, target)
+    else:
+        os.link(source, target, follow_symlinks=False)
+
+
+def _copy_and_publish(filepath: Path, target: Path) -> None:
+    """Stage a cross-filesystem copy so no incomplete file is published."""
+    # The watcher ignores .tmp files, including its own staging files.
+    fd, temp = tempfile.mkstemp(prefix=".explorer-", suffix=".tmp",
+                                dir=target.parent)
+    os.close(fd)
+    stage = Path(temp)
+    try:
+        # Keep links as links (and never delete the file they point at).
+        if filepath.is_symlink():
+            stage.unlink()
+            shutil.copy2(filepath, stage, follow_symlinks=False)
+        else:
+            shutil.copyfile(filepath, stage, follow_symlinks=False)
+            # Windows requires a writable handle for flushing file buffers.
+            with stage.open("r+b") as file:
+                os.fsync(file.fileno())
+            shutil.copystat(filepath, stage, follow_symlinks=False)
+        _publish_no_replace(stage, target)
+    finally:
+        stage.unlink(missing_ok=True)
+    filepath.unlink()
+
+
 def move_file(filepath: Path, dest: Path) -> bool:
-    """Move one file into dest, creating dest if it is missing."""
+    """Move one file without ever replacing an existing destination file."""
     try:
         dest.mkdir(parents=True, exist_ok=True)
-    except OSError as error:
-        log.error("Could not create the destination folder %s: %s", dest, error)
-        return False
-
-    try:
-        target = unique_target(dest, filepath)
-        shutil.move(str(filepath), str(target))
-        log.info("Moved: %s -> %s", filepath.name, target.parent)
-        return True
+        while True:
+            target = unique_target(dest, filepath)
+            try:
+                try:
+                    _publish_no_replace(filepath, target)
+                except OSError as error:
+                    if isinstance(error, FileExistsError):
+                        raise
+                    if (error.errno != errno.EXDEV
+                            and getattr(error, "winerror", None) != 17):
+                        raise
+                    _copy_and_publish(filepath, target)
+                else:
+                    if os.name != "nt":
+                        filepath.unlink()
+            except FileExistsError:
+                # A concurrent watcher (or another program) won this name.
+                # Ask for the next unused name and retry the atomic operation.
+                continue
+            log.info("Moved: %s -> %s", filepath.name, target.parent)
+            return True
     except (OSError, shutil.Error) as error:
         log.error("Could not move %s: %s", filepath.name, error)
         return False
-
 
 def sort_file(filepath: Path, rules: list, wait: bool = True) -> bool:
     """Move a file to the destination of the first rule it matches.
@@ -131,26 +210,22 @@ def sort_file(filepath: Path, rules: list, wait: bool = True) -> bool:
     if not usable:
         return False
 
-    if wait:
-        if not wait_until_complete(filepath):
-            return False
-    elif not filepath.exists():
-        return False
-
-    if not filepath.exists():
-        return False  # already moved by something else
-
     for rule in usable:
+        if not matches_rule(filepath, rule):
+            continue
         dest = Path(rule["destination"])
         try:
             same_folder = dest.resolve() == filepath.parent.resolve()
         except OSError:
             same_folder = False
         if same_folder:
-            continue  # the file is already where this rule wants it
+            return False  # first matching rule already satisfied
 
-        if matches_rule(filepath, rule):
-            return move_file(filepath, dest)  # first matching rule wins
+        if wait and not wait_until_complete(filepath):
+            return False
+        if not filepath.exists():
+            return False  # already moved by something else
+        return move_file(filepath, dest)  # first matching rule wins
     return False
 
 
@@ -174,7 +249,7 @@ def sort_existing(folder, rules: list, recursive: bool = False) -> int:
     for path in paths:
         if path.is_dir():
             continue
-        if sort_file(path, usable, wait=False):
+        if sort_file(path, usable, wait=True):
             moved += 1
     log.info("Sorted %s existing file(s) in %s", moved, folder)
     return moved

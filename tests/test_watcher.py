@@ -1,6 +1,9 @@
 """The sorting itself: what gets moved, what is left alone."""
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import threading
 
 import pytest
 
@@ -142,6 +145,7 @@ _sizes = iter(range(1, 10_000))
 def _growing(path):
     class Stat:
         st_size = next(_sizes)
+        st_mtime_ns = st_size
     return Stat()
 
 
@@ -167,3 +171,97 @@ def test_sort_existing_can_include_subfolders(src, dest):
 
 def test_sort_existing_on_a_missing_folder_is_harmless(tmp_path, dest):
     assert watcher.sort_existing(tmp_path / "nope", [rule(dest)]) == 0
+
+
+# ---------------------------------------------------------- regressions
+
+def test_concurrent_sources_never_overwrite(src, dest, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    first = make(src, "Invoice_2026.pdf", "first")
+    second = make(other, "Invoice_2026.pdf", "second")
+    barrier = threading.Barrier(2)
+    real_unique = watcher.unique_target
+
+    def simultaneous_target(folder, path):
+        target = real_unique(folder, path)
+        if target.name == "Invoice_2026.pdf":
+            barrier.wait(timeout=5)
+        return target
+
+    monkeypatch.setattr(watcher, "unique_target", simultaneous_target)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda p: watcher.move_file(p, dest), [first, second]))
+    assert results == [True, True]
+    assert not first.exists() and not second.exists()
+    assert sorted(p.read_text() for p in dest.iterdir()) == ["first", "second"]
+
+
+def test_cross_volume_move_keeps_both_files(src, dest, monkeypatch):
+    first = make(src, "Invoice_2026.pdf", "first")
+    dest.mkdir()
+    make(dest, "Invoice_2026.pdf", "existing")
+    real_publish = watcher._publish_no_replace
+
+    def cross_device(source, target):
+        if source == first:
+            raise OSError(errno.EXDEV, "cross-device move")
+        return real_publish(source, target)
+
+    monkeypatch.setattr(watcher, "_publish_no_replace", cross_device)
+    assert watcher.move_file(first, dest)
+    assert not first.exists()
+    assert sorted(p.read_text() for p in dest.iterdir()) == ["existing", "first"]
+    assert not list(dest.glob("*.tmp"))
+
+
+def test_first_rule_already_satisfied_stops_sort(src, dest):
+    f = make(src, "Invoice_2026.pdf")
+    assert not watcher.sort_file(f, [rule(src), rule(dest)], wait=False)
+    assert f.exists() and not dest.exists()
+
+
+def test_pause_in_writes_does_not_count_as_completion(src, monkeypatch):
+    f = make(src, "slow.pdf")
+    sizes = iter([1] * 5 + [2] * 5 + [3] * 30)
+    observed = []
+
+    def paused_stat(path, *args, **kwargs):
+        class Stat:
+            st_size = next(sizes)
+            st_mtime_ns = st_size
+        observed.append(Stat.st_size)
+        return Stat()
+
+    with monkeypatch.context() as m:
+        m.setattr(watcher.Path, "stat", paused_stat)
+        assert watcher.wait_until_complete(f, timeout=1, interval=.01)
+    assert observed[-1] == 3
+
+
+def test_wait_checks_open_writer_even_when_size_stable(src, monkeypatch):
+    f = make(src, "locked.pdf")
+    attempts = []
+
+    def writer_check(path):
+        attempts.append(path)
+        return False
+
+    monkeypatch.setattr(watcher, "_writer_is_closed", writer_check)
+    assert not watcher.wait_until_complete(f, timeout=.25, interval=.01)
+    assert len(attempts) >= 1
+    assert f.exists()
+
+
+def test_manual_sort_waits_for_incomplete_file(src, dest, monkeypatch):
+    f = make(src, "Invoice_2026.pdf")
+    observed = []
+
+    def not_finished(path):
+        observed.append(path)
+        return False
+
+    monkeypatch.setattr(watcher, "wait_until_complete", not_finished)
+    assert watcher.sort_existing(src, [rule(dest)]) == 0
+    assert observed == [f]
+    assert f.exists() and not dest.exists()
